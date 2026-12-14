@@ -65,6 +65,8 @@
   .auth-gate-reveal { font-family:var(--mono); font-size:10px; color:var(--text-dim); display:flex; align-items:center; gap:6px; cursor:pointer; }
   .auth-gate-btn { background:var(--gold); border:none; color:#1a1510; font-family:var(--mono); font-size:11px; text-transform:uppercase; letter-spacing:0.12em; padding:11px; cursor:pointer; transition:opacity 0.15s; }
   .auth-gate-btn:hover { opacity:0.88; }
+  .auth-gate-cancel { background:none; border:1px solid var(--border); color:var(--text-mid); font-family:var(--mono); font-size:10px; text-transform:uppercase; letter-spacing:0.12em; padding:10px; cursor:pointer; }
+  .auth-gate-cancel:hover { color:var(--text); border-color:var(--text-dim); }
 
   /* Sticky within #alertBar's own scroll, so "Dismiss all" stays reachable
      without scrolling back up. Opaque background — it sits over the list. */
@@ -735,6 +737,7 @@ body.viewer-mode .form-card { display: none !important; }
   text-align: center;
 }
 #viewerBanner strong { color: var(--gold); font-weight: 600; }
+#viewerBanner a { color: var(--gold); text-decoration: underline; cursor: pointer; white-space: nowrap; }
 
 /* ══ Mobile ═════════════════════════════════════════════════════
    Kept at the END of the stylesheet on purpose. A media query adds no
@@ -1023,7 +1026,7 @@ body.viewer-mode .form-card { display: none !important; }
 </head>
 <body>
 
-<div id="viewerBanner"><strong>Read-only access</strong> &nbsp;·&nbsp; you can view all field operations data; sending, editing, and syncing are disabled.</div>
+<div id="viewerBanner"><strong>View-only</strong> &nbsp;·&nbsp; sending, editing, and syncing need the admin token. &nbsp;<a href="#" onclick="openSignIn();return false">Admin sign in</a></div>
 
 <!-- Edit Leader Project Modal -->
 <div class="modal-overlay" id="editLeaderModal">
@@ -1365,27 +1368,30 @@ body.viewer-mode .form-card { display: none !important; }
   <div class="footer-text">Rasmus Auctions · Field Operations Dashboard · Railway</div>
 </footer>
 
-<!-- Access gate. Shown on a 401; the only reliable way to enter a token,
-     since browsers can suppress window.prompt entirely. -->
+<!-- Admin sign-in. Viewing needs no token; this panel opens from the
+     "Admin sign in" link, or when a saved token is rejected. An in-page panel
+     because browsers can suppress window.prompt entirely. -->
 <div id="authGate">
   <form class="auth-gate-inner" onsubmit="event.preventDefault();submitToken()">
-    <div class="auth-gate-title">Access Token Required</div>
-    <div class="auth-gate-msg" id="authGateMsg">Enter your dashboard access token to continue.</div>
+    <div class="auth-gate-title">Admin Sign In</div>
+    <div class="auth-gate-msg" id="authGateMsg"></div>
     <input class="auth-gate-input" id="authGateInput" type="password" autocomplete="current-password"
            spellcheck="false" autocapitalize="off" placeholder="Paste token…" />
     <label class="auth-gate-reveal">
       <input type="checkbox" onchange="document.getElementById('authGateInput').type = this.checked ? 'text' : 'password'" />
       Show token
     </label>
-    <button class="auth-gate-btn" type="submit">Unlock Dashboard</button>
+    <button class="auth-gate-btn" type="submit">Unlock Full Access</button>
+    <button class="auth-gate-cancel" type="button" onclick="closeGate()">Keep viewing read-only</button>
   </form>
 </div>
 
 <script>
 // ── Admin token ────────────────────────────────────────────────
-// Sent as X-Admin-Token on every /api/ call and as ?token= on the socket.
-// Held in localStorage so it is entered once per browser. A shared static
-// token in page JS gates URL discovery, not a determined attacker.
+// Viewing needs no token. The admin token unlocks sending, editing, and
+// syncing; once entered it is sent as X-Admin-Token on every /api/ call and
+// as ?token= on the socket, and held in localStorage so it is entered once
+// per browser.
 let adminToken = localStorage.getItem('adminToken') || '';
 
 // A ?token= in the URL signs this browser in, so a link can carry access to a
@@ -1403,26 +1409,44 @@ let adminToken = localStorage.getItem('adminToken') || '';
   history.replaceState(null, '', u.pathname + (u.search || '') + u.hash);
 })();
 
-// One gate per page load. Several /api/ calls and the socket can come back
-// unauthorized at once; without this guard each one reopens the panel.
+// One automatic prompt per page load. Several /api/ calls and the socket can
+// come back unauthorized at once; without this guard each one reopens it.
 let authPromptShown = false;
+// Set when a saved token was rejected and cleared: the page's data failed to
+// load, so leaving the panel reloads it as a plain (token-free) viewer.
+let reloadOnClose = false;
+
+const GATE_DEFAULT_MSG = 'Viewing is open to everyone. Enter the admin token to send emails, edit, and sync.';
 
 // An in-page panel rather than window.prompt. Chrome suppresses prompts once
 // a user dismisses one ("prevent this page from creating additional dialogs")
-// and blocks them outright in some embedded contexts — which left no way at
-// all to enter a token, on a page that cannot load without one.
-function requestToken(message) {
-  if (authPromptShown) return;
-  authPromptShown = true;
-  localStorage.removeItem('adminToken');
-  adminToken = '';
+// and blocks them outright in some embedded contexts.
+function openGate(message) {
   const gate = document.getElementById('authGate');
   if (!gate) return;
-  if (message) document.getElementById('authGateMsg').textContent = message;
+  document.getElementById('authGateMsg').textContent = message || GATE_DEFAULT_MSG;
   gate.classList.add('open');
   const input = document.getElementById('authGateInput');
   input.value = '';
   input.focus();
+}
+
+function openSignIn() { openGate(); }
+
+function closeGate() {
+  if (reloadOnClose) { location.reload(); return; }
+  document.getElementById('authGate').classList.remove('open');
+}
+
+// A saved token the server no longer accepts (mistyped, or rotated on
+// Railway). Drop it so the next load falls back to view-only.
+function requestToken() {
+  if (authPromptShown) return;
+  authPromptShown = true;
+  localStorage.removeItem('adminToken');
+  adminToken = '';
+  reloadOnClose = true;
+  openGate('That token was not accepted. Re-enter it, or keep viewing read-only.');
 }
 
 function submitToken() {
@@ -1448,21 +1472,22 @@ window.fetch = async (input, init = {}) => {
   const res = await rawFetch(input, init);
   if (isApi && res.status === 401) requestToken();
   if (isApi && res.status === 403) {
-    // Server rejected a mutation from a read-only token. Controls are hidden
+    // Server rejected a mutation from a view-only visitor. Controls are hidden
     // in viewer mode, so this only fires if one was missed.
-    alert('Read-only access — this action needs the full token.');
+    openGate('That action needs the admin token.');
   }
   return res;
 };
 
 // Viewer mode hides controls that would only 403. The server is the actual
-// gate; this is presentation so leaders are not shown buttons that fail.
+// gate; this is presentation so viewers are not shown buttons that fail.
+// 'public' is a visitor with no token; 'viewer' holds VIEWER_TOKEN.
 async function applyRole() {
   try {
     const res = await fetch('/api/auth/role');
     if (!res.ok) return;
     const { role } = await res.json();
-    if (role === 'viewer') {
+    if (role === 'viewer' || role === 'public') {
       document.body.classList.add('viewer-mode');
       const b = document.getElementById('viewerBanner');
       if (b) b.style.display = 'block';

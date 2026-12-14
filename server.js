@@ -35,10 +35,12 @@ app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
 
 // ── Auth ──────────────────────────────────────────────────────
-// Gates every /api/* route, GET included: /api/state and /api/sync/debug
-// expose seller contact details and raw CRM records, so read access needs
-// the token too. Unset ADMIN_TOKEN leaves the API open — correct for local
-// dev, never for Railway.
+// Viewing is open: with no token, GET/HEAD requests pass so anyone with the
+// link can see the dashboard. Every mutation (Gmail sends, HubSpot writes,
+// edits, deletes, syncs, AI calls) still needs ADMIN_TOKEN, and the raw
+// HubSpot diagnostic routes need a token too. Unset ADMIN_TOKEN leaves the
+// whole API open, mutations included — correct for local dev, never for
+// Railway.
 const auth = createAuth(process.env.ADMIN_TOKEN, process.env.VIEWER_TOKEN);
 
 app.use('/api', auth.middleware);
@@ -63,9 +65,10 @@ function broadcast() {
 }
 
 wss.on('connection', (ws, req) => {
-  // The first frame is a full state snapshot, so the handshake needs the
-  // same gate as GET /api/state. Browsers cannot set headers on a WebSocket
-  // handshake, so the token rides in the query string.
+  // The first frame is a full state snapshot, so the handshake follows the
+  // same rule as GET /api/state: no token is fine, a wrong token is refused.
+  // Browsers cannot set headers on a WebSocket handshake, so the token rides
+  // in the query string.
   if (!auth.authorizeSocket(req.url, req.headers.host)) {
     console.log('[WS] Rejected unauthorized connection');
     ws.close(4401, 'Unauthorized');

@@ -3,8 +3,8 @@ const { createAuth } = require('../auth');
 const TOKEN = 'correct-horse-battery-staple';
 
 // Minimal express req/res doubles — enough for the middleware contract.
-function mockReq(headerValue, method = 'GET') {
-  return { method, get: (name) => (name === 'X-Admin-Token' ? headerValue : undefined) };
+function mockReq(headerValue, method = 'GET', path = '/state') {
+  return { method, path, get: (name) => (name === 'X-Admin-Token' ? headerValue : undefined) };
 }
 
 function mockRes() {
@@ -14,9 +14,9 @@ function mockRes() {
   return res;
 }
 
-function runMiddleware(auth, headerValue, method = 'GET') {
+function runMiddleware(auth, headerValue, method = 'GET', path = '/state') {
   const res = mockRes();
-  const req = mockReq(headerValue, method);
+  const req = mockReq(headerValue, method, path);
   let nextCalled = false;
   auth.middleware(req, res, () => { nextCalled = true; });
   return { nextCalled, res, req };
@@ -50,9 +50,16 @@ describe('auth — token configured', () => {
     expect(auth.authorize(TOKEN + 'x')).toBe(false);
   });
 
-  test('rejects empty, missing, and non-string values without throwing', () => {
-    for (const bad of ['', undefined, null, 0, {}, [], true]) {
+  test('rejects non-string values without throwing', () => {
+    for (const bad of [0, {}, [], true]) {
       expect(auth.authorize(bad)).toBe(false);
+    }
+  });
+
+  test('treats an empty or missing token as a public viewer, not a rejection', () => {
+    for (const blank of ['', undefined, null]) {
+      expect(auth.roleFor(blank)).toBe('public');
+      expect(auth.authorize(blank)).toBe(true);
     }
   });
 
@@ -73,10 +80,11 @@ describe('auth — token configured', () => {
     expect(res.body).toEqual({ error: 'Unauthorized' });
   });
 
-  test('middleware 401s when the header is absent', () => {
-    const { nextCalled, res } = runMiddleware(auth, undefined);
-    expect(nextCalled).toBe(false);
-    expect(res.statusCode).toBe(401);
+  test('middleware lets a GET through when the header is absent', () => {
+    const { nextCalled, res, req } = runMiddleware(auth, undefined);
+    expect(nextCalled).toBe(true);
+    expect(res.statusCode).toBeNull();
+    expect(req.authRole).toBe('public');
   });
 });
 
@@ -99,20 +107,21 @@ describe('auth — websocket handshake', () => {
     expect(auth.authorizeSocket('/?token=wrong', 'localhost:3000')).toBe(false);
   });
 
-  test('rejects a handshake with no token at all', () => {
-    expect(auth.authorizeSocket('/', 'localhost:3000')).toBe(false);
+  test('accepts a handshake with no token at all (public viewer)', () => {
+    expect(auth.authorizeSocket('/', 'localhost:3000')).toBe(true);
   });
 
-  test('rejects an empty token param', () => {
-    expect(auth.authorizeSocket('/?token=', 'localhost:3000')).toBe(false);
+  test('accepts an empty token param (public viewer)', () => {
+    expect(auth.authorizeSocket('/?token=', 'localhost:3000')).toBe(true);
   });
 
   test('ignores other query params', () => {
     expect(auth.authorizeSocket(`/?a=1&token=${TOKEN}&b=2`, 'h')).toBe(true);
   });
 
-  test('rejects rather than throws on a malformed url', () => {
-    expect(auth.authorizeSocket('://::malformed', undefined)).toBe(false);
+  test('does not throw on a malformed url, and never grants a token role from one', () => {
+    expect(() => auth.authorizeSocket('://::malformed', undefined)).not.toThrow();
+    expect(auth.authorizeSocket('://::malformed?token=wrong', undefined)).toBe(false);
   });
 
   test('survives a missing host header', () => {
@@ -193,5 +202,55 @@ describe('auth — token not configured', () => {
     expect(auth.authorize('anything')).toBe(true);
     expect(auth.authorizeSocket('/', 'h')).toBe(true);
     expect(runMiddleware(auth, undefined).nextCalled).toBe(true);
+  });
+});
+
+// ── Public (no token) viewing ────────────────────────────────────
+
+describe('auth — public viewing with ADMIN_TOKEN set', () => {
+  let auth;
+  beforeEach(() => { auth = createAuth(TOKEN, VIEWER); });
+
+  test.each(['GET', 'HEAD'])('no token may %s dashboard data', (method) => {
+    for (const path of ['/state', '/hubspot-active-projects', '/leader-stats', '/auth/role']) {
+      const { nextCalled, req } = runMiddleware(auth, undefined, method, path);
+      expect(nextCalled).toBe(true);
+      expect(req.authRole).toBe('public');
+    }
+  });
+
+  test.each(['POST', 'PATCH', 'DELETE', 'PUT'])('no token is 403d on %s', (method) => {
+    for (const path of ['/projects/1', '/confirmations/1/send', '/email-tracking/1/send', '/sync/trigger', '/ai/summary']) {
+      const { nextCalled, res } = runMiddleware(auth, undefined, method, path);
+      expect(nextCalled).toBe(false);
+      expect(res.statusCode).toBe(403);
+    }
+  });
+
+  test.each([
+    '/sync/debug', '/sync/test-contact', '/sync/pipelines', '/sync/stages/147097136',
+    '/sync/deal-properties', '/sync/triage-debug/123', '/leader-stats/debug',
+  ])('no token cannot GET diagnostic route %s', (path) => {
+    const { nextCalled, res } = runMiddleware(auth, undefined, 'GET', path);
+    expect(nextCalled).toBe(false);
+    expect(res.statusCode).toBe(401);
+  });
+
+  test('viewer and admin tokens can still GET diagnostic routes', () => {
+    expect(runMiddleware(auth, VIEWER, 'GET', '/sync/debug').nextCalled).toBe(true);
+    expect(runMiddleware(auth, TOKEN, 'GET', '/sync/debug').nextCalled).toBe(true);
+  });
+
+  test('a wrong token is still 401, not silently downgraded to public', () => {
+    const { nextCalled, res } = runMiddleware(auth, 'stale-token', 'GET', '/state');
+    expect(nextCalled).toBe(false);
+    expect(res.statusCode).toBe(401);
+    expect(auth.authorizeSocket('/?token=stale-token', 'h')).toBe(false);
+  });
+
+  test('admin token still has full access', () => {
+    const { nextCalled, req } = runMiddleware(auth, TOKEN, 'POST', '/confirmations/1/send');
+    expect(nextCalled).toBe(true);
+    expect(req.authRole).toBe('admin');
   });
 });

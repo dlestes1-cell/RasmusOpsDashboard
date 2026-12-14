@@ -37,8 +37,8 @@ public/
 | `GMAIL_CLIENT_ID` | Gmail OAuth2 client ID |
 | `GMAIL_CLIENT_SECRET` | Gmail OAuth2 client secret |
 | `GMAIL_REFRESH_TOKEN` | Gmail OAuth2 refresh token (destes@rasmus.com) |
-| `ADMIN_TOKEN` | If set, **every** `/api/*` route (GET included) requires the `X-Admin-Token` header, and the WebSocket requires `?token=`. Grants full access. Unset = fully open API. Must stay set on Railway. |
-| `VIEWER_TOKEN` | Optional read-only token for field leaders. Passes GET/HEAD, 403s every mutation. Requires `ADMIN_TOKEN` to be set (ignored otherwise, and ignored if identical to it). |
+| `ADMIN_TOKEN` | If set, every **mutation** (POST/PATCH/DELETE — Gmail sends, HubSpot writes, edits, syncs, AI calls) requires the `X-Admin-Token` header. **Viewing needs no token**: GET/HEAD and the WebSocket are open to anyone with the link, except the HubSpot diagnostic routes (`/api/sync/*`, `*/debug`). Unset = fully open API, mutations included. Must stay set on Railway. |
+| `VIEWER_TOKEN` | Optional, now largely redundant since viewing is open. Read-only like a token-less visitor, but can also reach the diagnostic routes. Requires `ADMIN_TOKEN` to be set (ignored otherwise, and ignored if identical to it). |
 | `EMAIL_ALLOWED_DOMAINS` | Optional, comma-separated. Domains Gmail may send to. Defaults to `rasmus.com`. Seller contacts already in state are always allowed. |
 | `PORT` | Set by Railway automatically |
 
@@ -198,9 +198,15 @@ Shared modal (`#draftModal`) used for both confirmation drafts and ET drafts.
 
 3. **In-memory state resets on Railway redeploy**. Upgrade path: replace `state.js` with a pg-backed equivalent. All reads/writes go through exported functions so nothing else changes.
 
-4. **Auth (`auth.js`)**: Implemented end to end, two roles. When `ADMIN_TOKEN` is set, `createAuth()` gates every `/api/*` route (GET included — `/api/state` and `/api/sync/debug` expose seller contacts and raw CRM records) with a timing-safe compare, and the WebSocket handshake requires `?token=` or closes with code 4401. `VIEWER_TOKEN` is a read-only role for field leaders: GET/HEAD pass, mutations 403. The browser keeps its token in `localStorage` and injects the header via a global `fetch` wrapper, so no call site can forget it; `GET /api/auth/role` tells the page which role it holds so `body.viewer-mode` can hide controls that would only 403. **That hiding is cosmetic — the middleware is the actual gate.** **Caveat:** a shared static token living in page JS is visible to anyone who loads the dashboard, and a shared token gives no per-person audit trail or individual revocation. It gates casual URL discovery, not a determined attacker. Real per-user session auth is the durable fix if this stays internet-reachable.
+4. **Auth (`auth.js`)**: Viewing is open by design (Darren's call, Dec 2026) — no token prompt on load. Roles when `ADMIN_TOKEN` is set:
+   - `public` (no token): GET/HEAD and the WebSocket pass; mutations 403; diagnostic routes (`/api/sync/*`, `*/debug`) 401.
+   - `viewer` (`VIEWER_TOKEN`): GET/HEAD including diagnostics; mutations 403.
+   - `admin` (`ADMIN_TOKEN`): everything.
+   - A token that is present but **wrong** is 401 (socket closes 4401), not silently downgraded, so a stale/rotated token is surfaced.
 
-   Prior to this change the documented middleware did not exist at all — `ADMIN_TOKEN` was referenced only in this file and read nowhere in the code.
+   The page shows a "View-only" banner with an **Admin sign in** link that opens the token panel (`#authGate`). Once entered, the token lives in `localStorage` and a global `fetch` wrapper injects `X-Admin-Token`. A `?token=` URL param also signs a browser in. `GET /api/auth/role` tells the page its role so `body.viewer-mode` hides controls that would only 403. **That hiding is cosmetic — the middleware is the actual gate.**
+
+   **Exposure:** anyone with the URL can read everything in `/api/state`, including seller contact names, phones and emails. The live URL is listed in this public repo. Per-user login is the fix if that becomes a concern.
 
 5. **Double import in server.js** (line 7-8): `state` is required as a module AND destructured again. Minor, doesn't break anything.
 
